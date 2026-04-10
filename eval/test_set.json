@@ -1,0 +1,52 @@
+[
+  {
+    "question": "What are the key risks mentioned in the document?",
+    "ground_truth": "The document discusses various risk factors including market risks, regulatory risks, operational risks, and financial risks that could affect the company's performance.",
+    "doc_hint": "Look for a 'Risk Factors' or 'Risk Management' section"
+  },
+  {
+    "question": "Summarize the financial performance for the reported period.",
+    "ground_truth": "The document provides a summary of revenue, profit, and other key financial metrics for the reported fiscal year or quarter.",
+    "doc_hint": "Look in the 'Financial Highlights' or 'Management Discussion and Analysis' section"
+  },
+  {
+    "question": "What is the total revenue reported?",
+    "ground_truth": "The total revenue figure is mentioned in the financial statements or highlights section of the document.",
+    "doc_hint": "Check the income statement, P&L, or financial highlights"
+  },
+  {
+    "question": "What dividends were declared or paid during the period?",
+    "ground_truth": "The document mentions the dividend per share and total dividend payout for the reporting period.",
+    "doc_hint": "Check the 'Dividend' section or the notes to financial statements"
+  },
+  {
+    "question": "Who are the key members of the board of directors or management team?",
+    "ground_truth": "The document lists the board members, their roles, and sometimes their tenure or qualifications.",
+    "doc_hint": "Look in 'Corporate Governance' or 'Board of Directors' section"
+  },
+  {
+    "question": "What are the company's future plans or strategic outlook?",
+    "ground_truth": "The document outlines growth strategies, expansion plans, and management's outlook for the coming year.",
+    "doc_hint": "Check the 'Management Discussion', 'Chairman's Letter', or 'Outlook' section"
+  },
+  {
+    "question": "What is the net profit or net income for the period?",
+    "ground_truth": "The net profit after tax is disclosed in the income statement or profit and loss account.",
+    "doc_hint": "Check the consolidated income statement or P&L account"
+  },
+  {
+    "question": "What are the total assets and total liabilities of the company?",
+    "ground_truth": "The balance sheet discloses total assets, total liabilities, and shareholders' equity as of the reporting date.",
+    "doc_hint": "Check the balance sheet or statement of financial position"
+  },
+  {
+    "question": "What is the company's earnings per share (EPS)?",
+    "ground_truth": "The basic and diluted earnings per share are disclosed either in the financial statements or the financial highlights.",
+    "doc_hint": "Search for 'EPS' or 'earnings per share' in the financial statements"
+  },
+  {
+    "question": "Are there any significant events or material developments mentioned after the reporting period?",
+    "ground_truth": "The document may disclose post-balance-sheet events or subsequent events that have a material impact on the company.",
+    "doc_hint": "Look for 'Subsequent Events' or 'Post Balance Sheet Events' sections in the notes"
+  }
+]
