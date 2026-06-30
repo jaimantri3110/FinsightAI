@@ -48,8 +48,8 @@ def _get_embedding_model() -> SentenceTransformer:
     """
     global _embedding_model
     if _embedding_model is None:
-        logger.info("Loading sentence-transformer model all-MiniLM-L6-v2 …")
-        _embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+        logger.info("Loading sentence-transformer model BAAI/bge-base-en-v1.5 …")
+        _embedding_model = SentenceTransformer("BAAI/bge-base-en-v1.5")
         logger.info("Embedding model loaded.")
     return _embedding_model
 

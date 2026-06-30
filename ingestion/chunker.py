@@ -4,11 +4,16 @@ ingestion/chunker.py
 Splits parsed PDF pages into semantically meaningful chunks with metadata.
 
 Chunking strategy:
-1. Detect section headers using regex patterns common in financial documents.
-2. Group pages into sections; each section is chunked to ~500 tokens max.
-3. Apply a 50-word overlap between consecutive chunks within the same section.
-4. Attach rich metadata to every chunk (company, fiscal year, doc type, etc.).
-5. Use Gemini API for company name extraction and document type classification.
+1. Detect section headers using regex patterns common in financial documents,
+   including ALL-CAPS lines, numbered sections, and Title Case + keyword lines.
+2. Group pages into sections; prose and table text are tracked separately.
+3. Prose chunks: sentence-aware splitting (NLTK sent_tokenize) with a 2-sentence
+   overlap, capped at _MAX_TOKENS tokens (measured via tiktoken cl100k_base).
+4. Table chunks: split by rows, keeping each chunk within _MAX_TOKENS; tagged
+   with content_type='table' in metadata so retrievers can treat them differently.
+5. Attach rich metadata to every chunk: company, fiscal_year, doc_type, section,
+   page range, chunk_index (global document position), and content_type.
+6. Use Gemini API for company name extraction and document type classification.
 """
 
 import hashlib
@@ -18,9 +23,51 @@ import re
 from pathlib import Path
 from typing import Optional
 
+import nltk
+import tiktoken
+
 import llm
 
 logger = logging.getLogger(__name__)
+
+# ─── NLTK resource bootstrap ──────────────────────────────────────────────────
+
+def _ensure_nltk_resources() -> None:
+    """Download required NLTK data packages on first use (silent if present)."""
+    for resource, package in [
+        ("tokenizers/punkt_tab", "punkt_tab"),
+        ("corpora/stopwords", "stopwords"),
+    ]:
+        try:
+            nltk.data.find(resource)
+        except LookupError:
+            nltk.download(package, quiet=True)
+
+_ensure_nltk_resources()
+
+# ─── Tiktoken tokenizer (accurate token counting) ─────────────────────────────
+
+_TIKTOKEN_ENC: Optional[tiktoken.Encoding] = None
+
+
+def _get_tokenizer() -> tiktoken.Encoding:
+    """Return the cl100k_base tiktoken encoding singleton."""
+    global _TIKTOKEN_ENC
+    if _TIKTOKEN_ENC is None:
+        _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
+    return _TIKTOKEN_ENC
+
+
+def _count_tokens(text: str) -> int:
+    """Return the exact token count for a text string via tiktoken.
+
+    Args:
+        text: Any string.
+
+    Returns:
+        Number of tokens when encoded with cl100k_base.
+    """
+    return len(_get_tokenizer().encode(text))
 
 
 # ─── Header / section detection ───────────────────────────────────────────────
@@ -29,16 +76,24 @@ _FINANCIAL_KEYWORDS = re.compile(
     r"\b(profit|loss|balance sheet|revenue|income|management discussion|"
     r"notes to accounts|cash flow|segment|equity|liabilities|assets|"
     r"earnings|dividend|ebitda|consolidated|standalone|auditor|"
-    r"chairman|director|governance|risk factors|outlook|performance)\b",
+    r"chairman|director|governance|risk factors|outlook|performance|"
+    r"highlights|financial results|operations|expenditure|borrowings)\b",
     re.IGNORECASE,
 )
 
 _ALL_CAPS_LINE = re.compile(r"^[A-Z][A-Z\s\d\-&(),./]{4,}$")
-_SHORT_TITLE = re.compile(r"^.{1,59}$")
+_SHORT_TITLE = re.compile(r"^.{1,79}$")
+# Numbered sections: "1. Revenue", "2.1 Financial Highlights", "A. Overview"
+_NUMBERED_SECTION = re.compile(r"^(\d{1,2}\.[\d.]*|[A-Z]\.)\s+[A-Z]")
 
 
 def _is_section_header(line: str) -> bool:
     """Return True if a line looks like a financial-document section header.
+
+    Detects:
+    - ALL-CAPS lines longer than 4 chars.
+    - Short Title-Case lines containing financial keywords.
+    - Numbered sections (1., 2.1, A.) with a financial keyword.
 
     Args:
         line: A single stripped text line.
@@ -52,6 +107,8 @@ def _is_section_header(line: str) -> bool:
     if _ALL_CAPS_LINE.match(stripped) and len(stripped) > 4:
         return True
     if _SHORT_TITLE.match(stripped) and _FINANCIAL_KEYWORDS.search(stripped):
+        return True
+    if _NUMBERED_SECTION.match(stripped) and _FINANCIAL_KEYWORDS.search(stripped):
         return True
     return False
 
@@ -99,7 +156,6 @@ def _extract_company_llm(text: str, fallback: str) -> str:
             f"Text: {text[:500]}"
         )
         company = llm.call_llm(prompt).split("\n")[0].strip()
-        # Reject verbose non-answers: too many words or contains negation phrases
         if (
             not company
             or len(company.split()) > 5
@@ -144,20 +200,6 @@ def _classify_doc_type_llm(text: str) -> str:
         return "other"
 
 
-# ─── Token estimation ─────────────────────────────────────────────────────────
-
-def _word_count_to_tokens(words: list[str]) -> int:
-    """Estimate token count from words (approximation: tokens ≈ words * 1.3).
-
-    Args:
-        words: List of word strings.
-
-    Returns:
-        Estimated token count.
-    """
-    return int(len(words) * 1.3)
-
-
 # ─── Chunk ID generation ──────────────────────────────────────────────────────
 
 def _make_chunk_id(doc_name: str, section: str, page_start: int, chunk_index: int) -> str:
@@ -167,7 +209,7 @@ def _make_chunk_id(doc_name: str, section: str, page_start: int, chunk_index: in
         doc_name: Document file name.
         section: Section header text.
         page_start: Starting page number.
-        chunk_index: Index of the chunk within the section.
+        chunk_index: Global chunk index within the document.
 
     Returns:
         12-character hex string.
@@ -176,11 +218,61 @@ def _make_chunk_id(doc_name: str, section: str, page_start: int, chunk_index: in
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
 
-# ─── Core chunking ────────────────────────────────────────────────────────────
+# ─── Chunk factory helper ─────────────────────────────────────────────────────
 
-_MAX_TOKENS = 500
-_OVERLAP_WORDS = 50
+def _make_chunk(
+    text: str,
+    doc_name: str,
+    section: str,
+    page_start: int,
+    page_end: int,
+    company: str,
+    fiscal_year: str,
+    doc_type: str,
+    chunk_index: int,
+    content_type: str = "text",
+) -> dict:
+    """Build a chunk dict with fully-populated metadata.
 
+    Args:
+        text: Chunk text content.
+        doc_name: Document file name.
+        section: Section header label.
+        page_start: First page of this section.
+        page_end: Last page of this section.
+        company: Extracted company name.
+        fiscal_year: Extracted fiscal year.
+        doc_type: Classified document type.
+        chunk_index: Global position of this chunk within the document.
+        content_type: 'text' for prose, 'table' for table data.
+
+    Returns:
+        Chunk dict with 'text' and 'metadata' keys.
+    """
+    return {
+        "text": text,
+        "metadata": {
+            "doc_name": doc_name,
+            "company": company,
+            "fiscal_year": fiscal_year,
+            "doc_type": doc_type,
+            "section": section,
+            "page_start": page_start,
+            "page_end": page_end,
+            "chunk_index": chunk_index,
+            "content_type": content_type,
+            "chunk_id": _make_chunk_id(doc_name, section, page_start, chunk_index),
+        },
+    }
+
+
+# ─── Core chunking parameters ─────────────────────────────────────────────────
+
+_MAX_TOKENS = 400        # tiktoken tokens per chunk (fits bge-base-en-v1.5's 512-token limit)
+_OVERLAP_SENTENCES = 2   # sentences carried from the previous chunk for context continuity
+
+
+# ─── Prose chunking (sentence-aware) ─────────────────────────────────────────
 
 def _chunk_text(
     text: str,
@@ -193,58 +285,160 @@ def _chunk_text(
     doc_type: str,
     start_chunk_index: int = 0,
 ) -> list[dict]:
-    """Split a section's text into token-bounded chunks with overlap.
+    """Split prose text into sentence-aware, token-bounded chunks with overlap.
+
+    Sentences are kept whole so that each chunk represents a coherent thought,
+    producing better embedding representations than word-boundary splits.
 
     Args:
-        text: Full text of the section.
-        doc_name: Document file name (used for metadata).
+        text: Full prose text of a section.
+        doc_name: Document file name.
         section: Section header label.
         page_start: First page number of this section.
         page_end: Last page number of this section.
         company: Extracted company name.
         fiscal_year: Extracted fiscal year.
         doc_type: Classified document type.
-        start_chunk_index: Starting index for chunk IDs.
+        start_chunk_index: Starting global chunk index.
 
     Returns:
-        List of chunk dicts with text and metadata.
+        List of chunk dicts with 'text' and 'metadata'.
     """
-    words = text.split()
+    sentences = nltk.sent_tokenize(text)
+    if not sentences:
+        return []
+
     chunks: list[dict] = []
     chunk_index = start_chunk_index
-    prev_tail: list[str] = []
-
     i = 0
-    while i < len(words):
-        window: list[str] = prev_tail[:]
-        while i < len(words) and _word_count_to_tokens(window) < _MAX_TOKENS:
-            window.append(words[i])
-            i += 1
+
+    while i < len(sentences):
+        window: list[str] = []
+        token_count = 0
+        j = i
+
+        while j < len(sentences):
+            sent_tokens = _count_tokens(sentences[j])
+            # If adding this sentence would exceed the limit AND we already have
+            # content, stop here. Always include at least one sentence.
+            if token_count + sent_tokens > _MAX_TOKENS and window:
+                break
+            window.append(sentences[j])
+            token_count += sent_tokens
+            j += 1
+
+        if not window:
+            # Single sentence exceeds the token limit — force-include it alone.
+            window = [sentences[i]]
+            j = i + 1
 
         chunk_text = " ".join(window).strip()
         if chunk_text:
             chunks.append(
-                {
-                    "text": chunk_text,
-                    "metadata": {
-                        "doc_name": doc_name,
-                        "company": company,
-                        "fiscal_year": fiscal_year,
-                        "doc_type": doc_type,
-                        "section": section,
-                        "page_start": page_start,
-                        "page_end": page_end,
-                        "chunk_id": _make_chunk_id(doc_name, section, page_start, chunk_index),
-                    },
-                }
+                _make_chunk(
+                    chunk_text, doc_name, section,
+                    page_start, page_end,
+                    company, fiscal_year, doc_type,
+                    chunk_index,
+                )
             )
             chunk_index += 1
 
-        # Carry last OVERLAP_WORDS words as the tail for the next chunk
-        prev_tail = window[-_OVERLAP_WORDS:] if len(window) > _OVERLAP_WORDS else window[:]
+        # Overlap: step back OVERLAP_SENTENCES before the end of this window
+        i = max(i + 1, j - _OVERLAP_SENTENCES)
 
     return chunks
 
+
+# ─── Table chunking (row-aware) ───────────────────────────────────────────────
+
+def _chunk_table_text(
+    table_text: str,
+    doc_name: str,
+    section: str,
+    page_start: int,
+    page_end: int,
+    company: str,
+    fiscal_year: str,
+    doc_type: str,
+    start_chunk_index: int = 0,
+) -> list[dict]:
+    """Chunk table text while keeping rows intact.
+
+    Each individual table is kept whole when it fits within _MAX_TOKENS.
+    Oversized tables are split by row, never mid-row.  All chunks are tagged
+    with content_type='table' so retrievers can distinguish numerical data
+    from prose.
+
+    Args:
+        table_text: Raw table string(s) separated by double newlines.
+        doc_name: Document file name.
+        section: Section header label.
+        page_start: First page of this section.
+        page_end: Last page of this section.
+        company: Extracted company name.
+        fiscal_year: Extracted fiscal year.
+        doc_type: Classified document type.
+        start_chunk_index: Starting global chunk index.
+
+    Returns:
+        List of table chunk dicts tagged with content_type='table'.
+    """
+    tables = [t.strip() for t in table_text.split("\n\n") if t.strip()]
+    chunks: list[dict] = []
+    chunk_index = start_chunk_index
+
+    for table in tables:
+        if _count_tokens(table) <= _MAX_TOKENS:
+            # Whole table fits — keep it as one chunk.
+            chunks.append(
+                _make_chunk(
+                    table, doc_name, section,
+                    page_start, page_end,
+                    company, fiscal_year, doc_type,
+                    chunk_index, content_type="table",
+                )
+            )
+            chunk_index += 1
+        else:
+            # Table too large — split by rows, flush when limit approached.
+            rows = table.splitlines()
+            current_rows: list[str] = []
+            current_tokens = 0
+
+            for row in rows:
+                row_tokens = _count_tokens(row)
+                if current_tokens + row_tokens > _MAX_TOKENS and current_rows:
+                    chunks.append(
+                        _make_chunk(
+                            "\n".join(current_rows), doc_name, section,
+                            page_start, page_end,
+                            company, fiscal_year, doc_type,
+                            chunk_index, content_type="table",
+                        )
+                    )
+                    chunk_index += 1
+                    current_rows = [row]
+                    current_tokens = row_tokens
+                else:
+                    current_rows.append(row)
+                    current_tokens += row_tokens
+
+            if current_rows:
+                chunks.append(
+                    _make_chunk(
+                        "\n".join(current_rows), doc_name, section,
+                        page_start, page_end,
+                        company, fiscal_year, doc_type,
+                        chunk_index, content_type="table",
+                    )
+                )
+                chunk_index += 1
+
+    return chunks
+
+
+# ─── Public entry point ───────────────────────────────────────────────────────
 
 def chunk_pages(
     pages: list[dict],
@@ -254,6 +448,10 @@ def chunk_pages(
     doc_type: Optional[str] = None,
 ) -> list[dict]:
     """Convert page-level dicts into metadata-rich text chunks.
+
+    Prose and table content are split into separate chunk streams:
+    - Prose chunks use sentence-aware splitting with overlap.
+    - Table chunks are split by rows and tagged content_type='table'.
 
     Args:
         pages: Output of pdf_parser.parse_pdf().
@@ -269,12 +467,10 @@ def chunk_pages(
         logger.warning("chunk_pages received an empty pages list for %s", doc_name)
         return []
 
-    # Gather full document text for metadata extraction
     full_text = "\n".join(p["raw_text"] for p in pages)
     first_500 = full_text[:500]
     first_1000 = full_text[:1000]
 
-    # Extract metadata (use provided values or auto-detect)
     resolved_company = company or _extract_company_llm(first_500, fallback=doc_name.rsplit(".", 1)[0])
     resolved_fy = fiscal_year or _extract_fiscal_year(first_1000)
     resolved_doc_type = doc_type or _classify_doc_type_llm(first_1000)
@@ -285,35 +481,39 @@ def chunk_pages(
     )
 
     # ── Section-based grouping ────────────────────────────────────────────────
-    sections: list[dict] = []  # {header, page_start, page_end, text}
+    # Prose lines and table strings are tracked in separate accumulators so
+    # they can be chunked independently later.
+    sections: list[dict] = []
     current_section = "Introduction"
     current_page_start = pages[0]["page_number"]
-    current_lines: list[str] = []
     current_page_end = pages[0]["page_number"]
+    current_lines: list[str] = []
+    current_table_parts: list[str] = []
 
-    def _flush_section():
-        """Flush accumulated lines into the sections list and reset state."""
-        nonlocal current_lines
-        text = " ".join(current_lines).strip()
-        if text:
+    def _flush_section() -> None:
+        """Flush accumulated prose and table text into the sections list."""
+        nonlocal current_lines, current_table_parts
+        prose = " ".join(current_lines).strip()
+        tables = "\n\n".join(current_table_parts)
+        if prose or tables:
             sections.append(
                 {
                     "header": current_section,
                     "page_start": current_page_start,
                     "page_end": current_page_end,
-                    "text": text,
+                    "text": prose,
+                    "tables_text": tables,
                 }
             )
         current_lines = []
+        current_table_parts = []
 
     for page in pages:
         page_text = page["raw_text"]
         tables_text = page.get("tables_text", "")
-        combined = page_text
-        if tables_text:
-            combined += "\n" + tables_text
 
-        for line in combined.splitlines():
+        # Detect headers and accumulate prose lines from the text body only.
+        for line in page_text.splitlines():
             if _is_section_header(line):
                 _flush_section()
                 current_section = line.strip()
@@ -322,23 +522,43 @@ def chunk_pages(
                 current_lines.append(line)
             current_page_end = page["page_number"]
 
-    _flush_section()  # flush the last section
+        # Collect table text separately — not mixed into prose lines.
+        if tables_text:
+            current_table_parts.append(tables_text)
+
+    _flush_section()  # flush the final section
 
     # ── Produce chunks for each section ──────────────────────────────────────
     all_chunks: list[dict] = []
+
     for section in sections:
-        new_chunks = _chunk_text(
-            text=section["text"],
-            doc_name=doc_name,
-            section=section["header"],
-            page_start=section["page_start"],
-            page_end=section["page_end"],
-            company=resolved_company,
-            fiscal_year=resolved_fy,
-            doc_type=resolved_doc_type,
-            start_chunk_index=len(all_chunks),
-        )
-        all_chunks.extend(new_chunks)
+        if section["text"]:
+            prose_chunks = _chunk_text(
+                text=section["text"],
+                doc_name=doc_name,
+                section=section["header"],
+                page_start=section["page_start"],
+                page_end=section["page_end"],
+                company=resolved_company,
+                fiscal_year=resolved_fy,
+                doc_type=resolved_doc_type,
+                start_chunk_index=len(all_chunks),
+            )
+            all_chunks.extend(prose_chunks)
+
+        if section["tables_text"]:
+            table_chunks = _chunk_table_text(
+                table_text=section["tables_text"],
+                doc_name=doc_name,
+                section=section["header"],
+                page_start=section["page_start"],
+                page_end=section["page_end"],
+                company=resolved_company,
+                fiscal_year=resolved_fy,
+                doc_type=resolved_doc_type,
+                start_chunk_index=len(all_chunks),
+            )
+            all_chunks.extend(table_chunks)
 
     logger.info("Produced %d chunks from %s", len(all_chunks), doc_name)
     return all_chunks

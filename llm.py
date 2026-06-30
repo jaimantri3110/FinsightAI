@@ -3,22 +3,23 @@ llm.py
 ------
 Shared OpenRouter LLM client used across the entire FinSight AI pipeline.
 
-All Gemini calls (chunker metadata extraction, query rewriting, RAG answering)
+All LLM calls (chunker metadata extraction, query rewriting, RAG answering)
 route through the single `call_llm()` function here.
 
 OpenRouter exposes an OpenAI-compatible chat completions endpoint, so we use
 the `openai` SDK pointed at https://openrouter.ai/api/v1.
 
-Model used: google/gemini-2.0-flash-001  (free tier on OpenRouter)
+Model used: google/gemma-4-31b-it:free  (free tier on OpenRouter)
 Change OPENROUTER_MODEL to switch models without touching any other file.
 """
 
 import logging
 import os
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, RateLimitError
 
 # Load .env from project root — works regardless of CWD or subprocess env
 _ENV_FILE = Path(__file__).resolve().parent / ".env"
@@ -26,7 +27,7 @@ load_dotenv(_ENV_FILE, override=True)
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_MODEL = "google/gemini-2.0-flash-001"
+OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 _BASE_URL = "https://openrouter.ai/api/v1"
 _APP_TITLE = "FinSight AI"
 
@@ -57,11 +58,15 @@ def _get_api_key() -> str:
     )
 
 
+_MAX_RETRIES = 4
+_RETRY_BASE_DELAY = 15  # seconds; free-tier rate limits typically reset in ~30s
+
+
 def call_llm(prompt: str, temperature: float = 0.2) -> str:
     """Send a prompt to the LLM via OpenRouter and return the response text.
 
-    Uses the OpenAI-compatible chat completions endpoint. The prompt is sent
-    as a single user message.
+    Retries up to _MAX_RETRIES times on 429 rate-limit errors, with
+    exponential backoff. Free-tier models are rate-limited per minute.
 
     Args:
         prompt: The full prompt string to send to the model.
@@ -71,18 +76,27 @@ def call_llm(prompt: str, temperature: float = 0.2) -> str:
         The model's response text.
 
     Raises:
-        RuntimeError: If the API call fails (caller should catch and handle).
+        RuntimeError: If the API call fails after all retries.
     """
     client = OpenAI(
         api_key=_get_api_key(),
         base_url=_BASE_URL,
         default_headers={"X-Title": _APP_TITLE},
     )
-    response = client.chat.completions.create(
-        model=OPENROUTER_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=temperature,
-    )
-    text = response.choices[0].message.content or ""
-    logger.debug("LLM response (%d chars): %.120s", len(text), text)
-    return text.strip()
+    last_exc: Exception | None = None
+    for attempt in range(_MAX_RETRIES):
+        try:
+            response = client.chat.completions.create(
+                model=OPENROUTER_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=temperature,
+            )
+            text = response.choices[0].message.content or ""
+            logger.debug("LLM response (%d chars): %.120s", len(text), text)
+            return text.strip()
+        except RateLimitError as exc:
+            last_exc = exc
+            delay = _RETRY_BASE_DELAY * (2 ** attempt)
+            logger.warning("Rate limited (attempt %d/%d). Retrying in %ds…", attempt + 1, _MAX_RETRIES, delay)
+            time.sleep(delay)
+    raise RuntimeError(f"LLM call failed after {_MAX_RETRIES} retries: {last_exc}") from last_exc

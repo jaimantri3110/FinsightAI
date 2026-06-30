@@ -1,21 +1,21 @@
 """
 retrieval/fusion.py
 -------------------
-Hybrid retrieval via Reciprocal Rank Fusion (RRF).
+Hybrid retrieval via Reciprocal Rank Fusion (RRF) + cross-encoder re-ranking.
 
-RRF combines ranked lists from multiple retrievers without requiring score
-normalisation across retrievers.  A document's final score is the sum of
-1 / (rank + k) across all lists it appears in.
+Pipeline:
+1. Fetch top-_RERANK_CANDIDATES results from both dense and BM25 retrievers
+   (both now respect the same metadata filters).
+2. Merge their ranked lists using RRF (k=60) for deduplication and initial
+   ranking without requiring score normalisation across retrievers.
+3. Re-rank the fused candidate pool with a cross-encoder (ms-marco-MiniLM-L-6-v2).
+   Cross-encoders jointly encode the query and each passage, yielding far more
+   accurate relevance scores than bi-encoder cosine similarity or BM25.
+4. Return the top_k best chunks as a unified list, scored by the cross-encoder.
 
 References:
     Cormack, Clarke & Buettcher (2009) — "Reciprocal Rank Fusion outperforms
     Condorcet and individual Rank Learning Methods."
-
-Responsibilities:
-- Call dense retriever and BM25 retriever in parallel.
-- Merge their ranked lists using RRF (k=60).
-- Deduplicate by chunk_id.
-- Return the top_k best chunks as a unified list.
 """
 
 import logging
@@ -26,8 +26,31 @@ from retrieval.dense import dense_search
 
 logger = logging.getLogger(__name__)
 
-_RRF_K = 60  # Standard RRF constant; higher values reduce the impact of top ranks
+_RRF_K = 60          # Standard RRF constant
+_RERANK_CANDIDATES = 20  # Candidate pool size fed to the cross-encoder
 
+# ─── Cross-encoder singleton ──────────────────────────────────────────────────
+
+_reranker = None
+_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+
+def _get_reranker():
+    """Return the cross-encoder model singleton, loading it on first call.
+
+    Returns:
+        Loaded CrossEncoder instance.
+    """
+    global _reranker
+    if _reranker is None:
+        from sentence_transformers import CrossEncoder
+        logger.info("Loading cross-encoder re-ranker: %s", _RERANKER_MODEL)
+        _reranker = CrossEncoder(_RERANKER_MODEL)
+        logger.info("Cross-encoder loaded.")
+    return _reranker
+
+
+# ─── RRF helpers ──────────────────────────────────────────────────────────────
 
 def _rrf_score(rank: int, k: int = _RRF_K) -> float:
     """Compute the Reciprocal Rank Fusion score for a single result.
@@ -42,28 +65,30 @@ def _rrf_score(rank: int, k: int = _RRF_K) -> float:
     return 1.0 / (rank + k)
 
 
+# ─── Public entry point ───────────────────────────────────────────────────────
+
 def hybrid_search(
     query: str,
     filters: Optional[dict] = None,
     top_k: int = 5,
 ) -> list[dict]:
-    """Retrieve and fuse results from dense and BM25 retrievers using RRF.
+    """Retrieve, fuse, and re-rank results from dense and BM25 retrievers.
 
     Args:
         query: Natural-language query string.
         filters: Optional metadata filter dict (company, fiscal_year, doc_type).
-                 Applied to dense retrieval only; BM25 is unfiltered by default.
-        top_k: Number of final results to return after fusion.
+                 Applied to both dense and BM25 retrievers.
+        top_k: Number of final results to return after re-ranking.
 
     Returns:
         List of up to top_k result dicts, each containing:
             - text (str): Chunk text.
             - metadata (dict): Chunk metadata.
-            - score (float): Fused RRF score (higher is better).
+            - score (float): Cross-encoder relevance score (higher is better).
     """
-    # ── Fetch from both retrievers ────────────────────────────────────────────
-    dense_results = dense_search(query, top_k=10, filters=filters)
-    bm25_results = bm25_search(query, top_k=10)
+    # ── 1. Fetch from both retrievers ─────────────────────────────────────────
+    dense_results = dense_search(query, top_k=_RERANK_CANDIDATES, filters=filters)
+    bm25_results = bm25_search(query, top_k=_RERANK_CANDIDATES, filters=filters)
 
     logger.debug(
         "Fusion input: dense=%d results, bm25=%d results",
@@ -71,15 +96,12 @@ def hybrid_search(
         len(bm25_results),
     )
 
-    # ── Build RRF score map keyed by chunk_id ─────────────────────────────────
-    # Also keep the actual chunk data for the final output
+    # ── 2. RRF fusion keyed by chunk_id ───────────────────────────────────────
     chunk_scores: dict[str, float] = {}
     chunk_data: dict[str, dict] = {}
 
     def _chunk_key(result: dict) -> str:
-        """Return a stable key for a chunk result dict."""
         meta = result.get("metadata", {})
-        # Prefer chunk_id; fall back to text hash to handle missing IDs gracefully
         return meta.get("chunk_id") or str(hash(result.get("text", "")))
 
     for rank, result in enumerate(dense_results):
@@ -93,13 +115,30 @@ def hybrid_search(
         if key not in chunk_data:
             chunk_data[key] = result
 
-    # ── Sort by fused RRF score and return top_k ──────────────────────────────
-    sorted_keys = sorted(chunk_scores.keys(), key=lambda k: chunk_scores[k], reverse=True)
-    final: list[dict] = []
-    for key in sorted_keys[:top_k]:
+    # Sort all fused candidates by RRF score to build the re-ranking pool.
+    sorted_keys = sorted(chunk_scores, key=lambda k: chunk_scores[k], reverse=True)
+    candidates = []
+    for key in sorted_keys[:_RERANK_CANDIDATES]:
         item = dict(chunk_data[key])
         item["score"] = chunk_scores[key]
+        candidates.append(item)
+
+    if not candidates:
+        logger.debug("Hybrid search: no candidates after RRF fusion.")
+        return []
+
+    # ── 3. Cross-encoder re-ranking ───────────────────────────────────────────
+    reranker = _get_reranker()
+    pairs = [(query, c["text"]) for c in candidates]
+    ce_scores = reranker.predict(pairs)  # numpy array of floats (raw logits)
+
+    ranked = sorted(zip(ce_scores, candidates), key=lambda x: x[0], reverse=True)
+
+    final: list[dict] = []
+    for ce_score, item in ranked[:top_k]:
+        item = dict(item)
+        item["score"] = float(ce_score)
         final.append(item)
 
-    logger.debug("Hybrid search returning %d fused results.", len(final))
+    logger.debug("Hybrid search returning %d re-ranked results.", len(final))
     return final

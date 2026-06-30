@@ -7,7 +7,13 @@ Responsibilities:
 - Embed the user's query with the same model used during ingestion.
 - Query the ChromaDB 'financial_docs' collection for nearest neighbours.
 - Support optional metadata filters (company, fiscal_year, doc_type).
+- Discard candidates below a minimum cosine similarity threshold.
 - Return results as a list of standardised dicts.
+
+Model: BAAI/bge-base-en-v1.5
+    768-dimensional embeddings, ~10% better nDCG@10 than all-MiniLM-L6-v2 on
+    MTEB retrieval benchmarks, 512-token context window (vs 256).
+    v1.5 does not require a query instruction prefix.
 """
 
 import logging
@@ -21,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 _embedding_model: Optional[SentenceTransformer] = None
 
+# Chunks with cosine similarity below this value are excluded from results.
+# Prevents irrelevant content from polluting the fusion stage.
+_MIN_SIMILARITY = 0.3
+
 
 def _get_model() -> SentenceTransformer:
     """Return the embedding model singleton.
@@ -30,8 +40,8 @@ def _get_model() -> SentenceTransformer:
     """
     global _embedding_model
     if _embedding_model is None:
-        logger.info("Dense retriever: loading sentence-transformer model …")
-        _embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+        logger.info("Dense retriever: loading sentence-transformer model BAAI/bge-base-en-v1.5 …")
+        _embedding_model = SentenceTransformer("BAAI/bge-base-en-v1.5")
     return _embedding_model
 
 
@@ -76,7 +86,7 @@ def dense_search(
         filters: Optional filter dict with keys company, fiscal_year, doc_type.
 
     Returns:
-        List of result dicts, each containing:
+        List of result dicts (cosine similarity >= _MIN_SIMILARITY), each with:
             - text (str): The chunk text.
             - metadata (dict): Chunk metadata from ChromaDB.
             - score (float): Cosine similarity score (0–1, higher is better).
@@ -113,7 +123,10 @@ def dense_search(
     for doc, meta, dist in zip(documents, metadatas, distances):
         # ChromaDB cosine distance is in [0, 2]; convert to similarity in [0, 1]
         similarity = max(0.0, 1.0 - dist / 2.0)
+        if similarity < _MIN_SIMILARITY:
+            continue
         output.append({"text": doc, "metadata": meta, "score": similarity})
 
-    logger.debug("Dense search returned %d results for query: %.60s", len(output), query)
+    logger.debug("Dense search returned %d results (similarity >= %.2f) for query: %.60s",
+                 len(output), _MIN_SIMILARITY, query)
     return output

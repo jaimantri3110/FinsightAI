@@ -18,6 +18,7 @@ Session memory is kept in a module-level dict.  This is intentionally simple
 """
 
 import logging
+import re
 from typing import Optional
 
 import llm
@@ -36,6 +37,11 @@ _session_store: dict[str, list[dict]] = {}
 _MAX_HISTORY_TURNS = 10  # Drop oldest pair when this limit is reached
 _FALLBACK_PHRASE = "I don't have enough information in the provided documents."
 _DOC_OVERVIEW_CHUNKS = 20  # How many page-ordered chunks to feed on fallback
+
+# Matches citations the LLM is instructed to emit: [doc_name, section, Page N]
+_CITATION_RE = re.compile(
+    r"\[([^\],]+?),\s*([^\],]+?),\s*[Pp]age[s]?\s*[\d\-–]+\]"
+)
 
 
 def _get_doc_overview_chunks(filters: Optional[dict], n: int = _DOC_OVERVIEW_CHUNKS) -> list[dict]:
@@ -74,11 +80,14 @@ def _get_doc_overview_chunks(filters: Optional[dict], n: int = _DOC_OVERVIEW_CHU
 
 
 def _extract_citations(answer_text: str, chunks: list[dict]) -> list[dict]:
-    """Extract source metadata for chunks whose doc_name appears in the answer.
+    """Parse citation references from the answer and map them to chunk metadata.
 
-    The model is instructed to cite sources as [doc_name, section, page].
-    This function returns the metadata of any chunk whose doc_name is
-    explicitly referenced in the answer text.
+    The model is instructed to cite sources in the format:
+        [doc_name, section, Page N]
+    This function uses a regex to find all such citations and returns the
+    metadata of the matching chunks.  Falls back to returning all retrieved
+    chunks when no explicit citation is parsed (e.g. the model answered
+    without citing, or used a slightly different format).
 
     Args:
         answer_text: The raw answer string from the LLM.
@@ -87,26 +96,44 @@ def _extract_citations(answer_text: str, chunks: list[dict]) -> list[dict]:
     Returns:
         Deduplicated list of metadata dicts for cited sources.
     """
+    # Build a doc_name → metadata lookup from the retrieved chunks.
+    chunks_by_doc: dict[str, list[dict]] = {}
+    for chunk in chunks:
+        meta = chunk.get("metadata", {})
+        dn = meta.get("doc_name", "")
+        if dn:
+            chunks_by_doc.setdefault(dn, []).append(meta)
+
     cited: list[dict] = []
     seen_ids: set[str] = set()
 
-    for chunk in chunks:
-        meta = chunk.get("metadata", {})
-        doc_name = meta.get("doc_name", "")
-        chunk_id = meta.get("chunk_id", "")
+    for match in _CITATION_RE.finditer(answer_text):
+        cited_doc = match.group(1).strip()
 
-        if doc_name and doc_name in answer_text and chunk_id not in seen_ids:
-            cited.append(meta)
-            seen_ids.add(chunk_id)
+        # Exact match first; then partial match for truncated doc names.
+        matched_metas = chunks_by_doc.get(cited_doc) or next(
+            (
+                metas
+                for dn, metas in chunks_by_doc.items()
+                if cited_doc in dn or dn in cited_doc
+            ),
+            None,
+        )
+        if matched_metas:
+            for meta in matched_metas:
+                cid = meta.get("chunk_id", "")
+                if cid not in seen_ids:
+                    cited.append(meta)
+                    seen_ids.add(cid)
 
-    # If the model cited nothing explicitly, return all retrieved sources
+    # Fallback: return all retrieved sources when no citation was parsed.
     if not cited:
         for chunk in chunks:
             meta = chunk.get("metadata", {})
-            chunk_id = meta.get("chunk_id", "")
-            if chunk_id not in seen_ids:
+            cid = meta.get("chunk_id", "")
+            if cid not in seen_ids:
                 cited.append(meta)
-                seen_ids.add(chunk_id)
+                seen_ids.add(cid)
 
     return cited
 
