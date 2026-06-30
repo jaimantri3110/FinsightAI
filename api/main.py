@@ -4,36 +4,40 @@ api/main.py
 FastAPI application for FinSight AI.
 
 Endpoints:
-    POST /ingest          — Upload and ingest a PDF document
-    POST /query           — Ask a question against ingested documents
-    GET  /documents       — List all ingested documents
-    GET  /history/{id}    — Retrieve conversation history for a session
-    DELETE /documents/{id} — Remove a document from the index
-    GET  /health          — Health check with collection stats
+    POST /ingest                  — Upload a PDF; returns job_id immediately (202)
+    GET  /ingest/status/{job_id}  — Poll ingestion job status
+    POST /query                   — Ask a question against ingested documents
+    GET  /documents               — List all ingested documents
+    GET  /history/{id}            — Retrieve conversation history for a session
+    DELETE /documents/{id}        — Remove a document from the index
+    GET  /health                  — Health check with collection stats
 
-The application uses a lifespan context manager to:
-    - Rebuild the BM25 index from ChromaDB on startup.
-    - Log the startup/shutdown events.
+Async design:
+    /ingest returns 202 immediately and runs the heavy pipeline
+    (PDF parsing, embedding, ChromaDB upsert, BM25 rebuild) in a background
+    thread via FastAPI BackgroundTasks so the event loop is never blocked.
+
+    /query is a sync def — FastAPI runs it in a thread pool automatically,
+    keeping the event loop free for concurrent requests.
 
 Request logging middleware records endpoint, latency (ms), and timestamp
 to both the console and logs/app.log.
 """
 
-import json
 import logging
 import os
 import shutil
 import tempfile
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-# Load .env FIRST — before any project module is imported — so GEMINI_API_KEY
-# is in os.environ when chunker / rewriter / rag_chain are first imported.
+# Load .env FIRST — before any project module is imported.
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -59,6 +63,38 @@ from chain.rag_chain import get_session_history  # noqa: E402
 from ingestion.embedder import _load_registry, _save_registry, get_collection  # noqa: E402
 from ingestion.embedder import ingest_pdf as _ingest_pdf  # noqa: E402
 from retrieval.bm25_retriever import build_index as _build_bm25  # noqa: E402
+
+# ─── In-memory ingestion job store ───────────────────────────────────────────
+# Maps job_id → status dict.  Intentionally simple (in-process); for
+# production replace with Redis or a database-backed task queue.
+_ingest_jobs: dict[str, dict] = {}
+
+
+def _run_ingest(job_id: str, file_path: str, doc_name: str) -> None:
+    """Blocking ingestion worker — runs in a background thread.
+
+    FastAPI's BackgroundTasks executes sync callables in a thread pool
+    (via anyio), so this never blocks the event loop.
+
+    Args:
+        job_id:    UUID assigned at upload time.
+        file_path: Absolute path to the saved PDF (cleaned up here after use).
+        doc_name:  Original filename, used only for logging.
+    """
+    try:
+        result = _ingest_pdf(file_path)
+        _build_bm25()
+        _ingest_jobs[job_id] = {"status": "done", **result}
+        logger.info(
+            "Ingest job %s complete: %s | chunks=%d",
+            job_id, doc_name, result.get("chunk_count", 0),
+        )
+    except Exception as exc:
+        logger.error("Ingest job %s failed for %s: %s", job_id, doc_name, exc)
+        _ingest_jobs[job_id] = {"status": "failed", "error": str(exc)}
+    finally:
+        Path(file_path).unlink(missing_ok=True)
+
 
 # ─── Pydantic request / response models ──────────────────────────────────────
 
@@ -158,21 +194,25 @@ async def health():
     }
 
 
-@app.post("/ingest", summary="Ingest a PDF document")
-async def ingest(file: UploadFile = File(...)):
-    """Upload a PDF and run the full ingestion pipeline.
+@app.post("/ingest", status_code=202, summary="Ingest a PDF document (async)")
+async def ingest(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+):
+    """Upload a PDF and start the ingestion pipeline in the background.
 
-    The file is saved to a temporary location, processed, then removed.
+    Returns 202 Accepted immediately with a job_id.  Poll
+    GET /ingest/status/{job_id} to track progress.
 
     Args:
+        background_tasks: Injected by FastAPI — runs the worker in a thread.
         file: The uploaded PDF file (multipart/form-data).
 
     Returns:
-        Dict with doc_id, company, fiscal_year, doc_type, chunk_count.
+        Dict with job_id, status='processing', and doc_name.
 
     Raises:
         400: If the file is not a PDF.
-        500: If ingestion fails for any reason.
     """
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
@@ -180,32 +220,53 @@ async def ingest(file: UploadFile = File(...)):
             detail="Only PDF files are supported. Please upload a .pdf file.",
         )
 
-    # Save to a temp file so pdfplumber can open it by path
+    # Stream upload to a temp file (fast — happens before returning 202).
     suffix = Path(file.filename).suffix
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         shutil.copyfileobj(file.file, tmp)
         tmp_path = tmp.name
 
-    # Rename temp file to preserve original filename (used as doc_name)
+    # Rename to preserve the original filename (used as doc_name in metadata).
     target_path = Path(tmp_path).parent / file.filename
     os.rename(tmp_path, target_path)
 
-    try:
-        result = _ingest_pdf(str(target_path))
-        # Rebuild BM25 index so new document is immediately searchable
-        _build_bm25()
-        logger.info("Ingested: %s | company=%s | chunks=%d", file.filename, result.get("company"), result.get("chunk_count"))
-        return {"success": True, **result}
-    except Exception as exc:
-        logger.error("Ingestion failed for %s: %s", file.filename, exc)
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {exc}") from exc
-    finally:
-        target_path.unlink(missing_ok=True)
+    job_id = str(uuid.uuid4())
+    _ingest_jobs[job_id] = {"status": "processing", "doc_name": file.filename}
+
+    # Hand off to a background thread — event loop is immediately free.
+    background_tasks.add_task(_run_ingest, job_id, str(target_path), file.filename)
+
+    logger.info("Ingest job %s queued for: %s", job_id, file.filename)
+    return {"job_id": job_id, "status": "processing", "doc_name": file.filename}
+
+
+@app.get("/ingest/status/{job_id}", summary="Poll ingestion job status")
+async def ingest_status(job_id: str):
+    """Return the current status of a background ingestion job.
+
+    Args:
+        job_id: The UUID returned by POST /ingest.
+
+    Returns:
+        Dict with status ('processing' | 'done' | 'failed') and,
+        on success, the full ingestion result (company, chunk_count, etc.).
+
+    Raises:
+        404: If the job_id is not found.
+    """
+    job = _ingest_jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return job
 
 
 @app.post("/query", response_model=QueryResponse, summary="Ask a question")
-async def query(req: QueryRequest):
+def query(req: QueryRequest):
     """Answer a natural-language question using the RAG pipeline.
+
+    Declared as a sync def so FastAPI runs it in a thread pool (via anyio),
+    keeping the event loop free for concurrent requests during the 4-12 second
+    embedding + retrieval + LLM call.
 
     Args:
         req: QueryRequest with question, session_id, and optional filters.

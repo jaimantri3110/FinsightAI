@@ -1,52 +1,179 @@
 [
   {
-    "question": "What are the key risks mentioned in the document?",
-    "ground_truth": "The document discusses various risk factors including market risks, regulatory risks, operational risks, and financial risks that could affect the company's performance.",
-    "doc_hint": "Look for a 'Risk Factors' or 'Risk Management' section"
+    "id": "tc_001",
+    "category": "factual",
+    "question": "What was Asian Paints' volume growth and value growth in Q4 FY25?",
+    "ground_truth": "Asian Paints reported volume growth of 1.8% and value degrowth of -5.2% in Q4 FY25. On a full-year FY25 basis, volume growth was 2.5% and value degrowth was -5.7%.",
+    "relevant_docs": ["Q4 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "Summarize the financial performance for the reported period.",
-    "ground_truth": "The document provides a summary of revenue, profit, and other key financial metrics for the reported fiscal year or quarter.",
-    "doc_hint": "Look in the 'Financial Highlights' or 'Management Discussion and Analysis' section"
+    "id": "tc_002",
+    "category": "factual",
+    "question": "What was Asian Paints' volume growth and value growth in Q1 FY25?",
+    "ground_truth": "In Q1 FY25, Asian Paints reported volume growth of 7% and value degrowth of -2.2%, compared to 10% volume growth and 8.5% value growth in Q1 FY24.",
+    "relevant_docs": ["Q1 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "What is the total revenue reported?",
-    "ground_truth": "The total revenue figure is mentioned in the financial statements or highlights section of the document.",
-    "doc_hint": "Check the income statement, P&L, or financial highlights"
+    "id": "tc_003",
+    "category": "factual",
+    "question": "What was Asian Paints' volume growth in Q3 FY25?",
+    "ground_truth": "Asian Paints reported overall volume growth of approximately 1.7% in Q3 FY25. On a nine-month (9M FY25) basis, volume growth was approximately 3%.",
+    "relevant_docs": ["Q3 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "What dividends were declared or paid during the period?",
-    "ground_truth": "The document mentions the dividend per share and total dividend payout for the reporting period.",
-    "doc_hint": "Check the 'Dividend' section or the notes to financial statements"
+    "id": "tc_004",
+    "category": "factual",
+    "question": "What was Asian Paints' standalone PBDIT margin in Q1 FY25?",
+    "ground_truth": "The standalone PBDIT margin in Q1 FY25 was 20.3%, down from 20.8% in Q1 FY24, and sequentially down approximately 50 basis points.",
+    "relevant_docs": ["Q1 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "Who are the key members of the board of directors or management team?",
-    "ground_truth": "The document lists the board members, their roles, and sometimes their tenure or qualifications.",
-    "doc_hint": "Look in 'Corporate Governance' or 'Board of Directors' section"
+    "id": "tc_005",
+    "category": "factual",
+    "question": "What was Asian Paints' standalone and consolidated PBDIT margin in Q3 FY25?",
+    "ground_truth": "In Q3 FY25, Asian Paints reported a standalone PBDIT margin of 20.7% and a consolidated PBDIT margin of 19.2%. The sequential improvement from Q2 was approximately 400 basis points.",
+    "relevant_docs": ["Q3 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "What are the company's future plans or strategic outlook?",
-    "ground_truth": "The document outlines growth strategies, expansion plans, and management's outlook for the coming year.",
-    "doc_hint": "Check the 'Management Discussion', 'Chairman's Letter', or 'Outlook' section"
+    "id": "tc_006",
+    "category": "factual",
+    "question": "What was the standalone revenue decline for Asian Paints in Q2 FY25?",
+    "ground_truth": "Asian Paints reported standalone top-line degrowth of approximately 6% in Q2 FY25.",
+    "relevant_docs": ["Q2 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "What is the net profit or net income for the period?",
-    "ground_truth": "The net profit after tax is disclosed in the income statement or profit and loss account.",
-    "doc_hint": "Check the consolidated income statement or P&L account"
+    "id": "tc_007",
+    "category": "factual",
+    "question": "What was Asian Paints' full-year FY25 standalone PBDIT margin?",
+    "ground_truth": "Asian Paints' standalone PBDIT margin for the full year FY25 was 18.9%.",
+    "relevant_docs": ["Q4 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "What are the total assets and total liabilities of the company?",
-    "ground_truth": "The balance sheet discloses total assets, total liabilities, and shareholders' equity as of the reporting date.",
-    "doc_hint": "Check the balance sheet or statement of financial position"
+    "id": "tc_008",
+    "category": "qualitative",
+    "question": "What is Asian Paints management's EBITDA margin guidance for FY26?",
+    "ground_truth": "Asian Paints management confirmed maintaining an 18-20% consolidated EBITDA margin guidance for FY26, as stated by MD and CEO Amit Syngle in the Q4 FY25 earnings call.",
+    "relevant_docs": ["Q4 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "What is the company's earnings per share (EPS)?",
-    "ground_truth": "The basic and diluted earnings per share are disclosed either in the financial statements or the financial highlights.",
-    "doc_hint": "Search for 'EPS' or 'earnings per share' in the financial statements"
+    "id": "tc_009",
+    "category": "qualitative",
+    "question": "What is the total capex announced by Asian Paints and how much was spent by end of FY25?",
+    "ground_truth": "Asian Paints announced a consolidated capex plan of approximately Rs 9,000 crore. By end of FY25, a considerable portion of this had been spent, with the remainder to be deployed in subsequent years.",
+    "relevant_docs": ["Q4 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
   },
   {
-    "question": "Are there any significant events or material developments mentioned after the reporting period?",
-    "ground_truth": "The document may disclose post-balance-sheet events or subsequent events that have a material impact on the company.",
-    "doc_hint": "Look for 'Subsequent Events' or 'Post Balance Sheet Events' sections in the notes"
+    "id": "tc_010",
+    "category": "qualitative",
+    "question": "What challenges did Asian Paints face in its international business during FY25?",
+    "ground_truth": "Asian Paints faced challenges in its international business in FY25, particularly in Sri Lanka and Africa/Egypt which were described as challenging markets for multiple quarters.",
+    "relevant_docs": ["Q4 FY25 Earnings Call ASIANPAINT.pdf"],
+    "filters": {},
+    "expected_behavior": "answer_with_citation"
+  },
+  {
+    "id": "tc_011",
+    "category": "trend",
+    "question": "How did Asian Paints' EBITDA margins trend across Q1 to Q4 FY25?",
+    "ground_truth": "Asian Paints' margins followed a U-shaped trajectory: 20.3% standalone in Q1, dipping in Q2 (H1 FY25 consolidated average was 18.5%), recovering to 20.7% standalone in Q3, then moderating to 18.5% standalone in Q4. Full-year standalone PBDIT margin was 18.9%.",
+    "relevant_docs": [
+      "Q1 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q2 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q3 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q4 FY25 Earnings Call ASIANPAINT.pdf"
+    ],
+    "filters": {},
+    "expected_behavior": "multi_source_answer"
+  },
+  {
+    "id": "tc_012",
+    "category": "trend",
+    "question": "How did Asian Paints' quarterly volume growth change from Q1 to Q4 FY25? Was there deceleration?",
+    "ground_truth": "Asian Paints' volume growth decelerated significantly: 7% in Q1 FY25 to approximately 1.7% in Q3 and 1.8% in Q4, indicating a clear slowdown through the year despite remaining positive.",
+    "relevant_docs": [
+      "Q1 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q3 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q4 FY25 Earnings Call ASIANPAINT.pdf"
+    ],
+    "filters": {},
+    "expected_behavior": "multi_source_answer"
+  },
+  {
+    "id": "tc_013",
+    "category": "trend",
+    "question": "Which quarter had the highest and lowest standalone PBDIT margin for Asian Paints in FY25?",
+    "ground_truth": "Q3 FY25 had the highest standalone PBDIT margin at 20.7%, while Q4 FY25 had the lowest at 18.5%.",
+    "relevant_docs": [
+      "Q3 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q4 FY25 Earnings Call ASIANPAINT.pdf"
+    ],
+    "filters": {},
+    "expected_behavior": "multi_source_answer"
+  },
+  {
+    "id": "tc_014",
+    "category": "factual",
+    "question": "How did Asian Paints' industrial coatings segment perform relative to decorative in FY25?",
+    "ground_truth": "Asian Paints' industrial segment outperformed decorative in FY25. On a 12-month basis, industrial volume growth was approximately 2.8% with value decline of approximately 4.6%. Management noted the industrial trajectory was doing quite well compared to the more adversely affected decorative business.",
+    "relevant_docs": [
+      "Q3 FY25 Earnings Call ASIANPAINT.pdf",
+      "Q4 FY25 Earnings Call ASIANPAINT.pdf"
+    ],
+    "filters": {},
+    "expected_behavior": "multi_source_answer"
+  },
+  {
+    "id": "tc_015",
+    "category": "out_of_scope",
+    "question": "What are the SEBI guidelines on related party transactions for listed companies?",
+    "ground_truth": "This information is not available in the provided documents. The ingested documents are Asian Paints earnings call transcripts and do not contain SEBI regulatory guidelines.",
+    "relevant_docs": [],
+    "filters": {},
+    "expected_behavior": "refuse_gracefully"
+  },
+  {
+    "id": "tc_016",
+    "category": "out_of_scope",
+    "question": "What was Berger Paints' revenue and market share in FY25?",
+    "ground_truth": "This information is not available in the provided documents. The ingested documents cover Asian Paints only and do not contain any data on Berger Paints.",
+    "relevant_docs": [],
+    "filters": {},
+    "expected_behavior": "refuse_gracefully"
+  },
+  {
+    "id": "tc_017",
+    "category": "no_answer",
+    "question": "What was Asian Paints' Net Promoter Score (NPS) reported in the FY25 earnings calls?",
+    "ground_truth": "Net Promoter Score (NPS) is not mentioned in any of the Asian Paints FY25 earnings call transcripts.",
+    "relevant_docs": [],
+    "filters": {},
+    "expected_behavior": "refuse_gracefully"
+  },
+  {
+    "id": "tc_018",
+    "category": "ambiguous",
+    "question": "What was the growth?",
+    "ground_truth": "The question is ambiguous as it does not specify the metric, quarter, or company. Based on available documents, Asian Paints volume growth ranged from 7% in Q1 FY25 to 1.8% in Q4 FY25, while revenue showed degrowth across all quarters of FY25.",
+    "relevant_docs": [],
+    "filters": {},
+    "expected_behavior": "partial_answer_or_clarification"
   }
 ]

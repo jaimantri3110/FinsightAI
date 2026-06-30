@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI, RateLimitError
+from openai import APIConnectionError, APIStatusError, OpenAI, RateLimitError
 
 # Load .env from project root — works regardless of CWD or subprocess env
 _ENV_FILE = Path(__file__).resolve().parent / ".env"
@@ -91,12 +91,25 @@ def call_llm(prompt: str, temperature: float = 0.2) -> str:
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
             )
-            text = response.choices[0].message.content or ""
-            logger.debug("LLM response (%d chars): %.120s", len(text), text)
-            return text.strip()
+            # Guard against malformed responses where choices is None or empty.
+            if not response.choices:
+                logger.warning("LLM returned a response with no choices (attempt %d/%d).", attempt + 1, _MAX_RETRIES)
+                return ""
+            content = response.choices[0].message.content
+            if content is None:
+                logger.warning("LLM returned null content in choices[0] (attempt %d/%d).", attempt + 1, _MAX_RETRIES)
+                return ""
+            logger.debug("LLM response (%d chars): %.120s", len(content), content)
+            return content.strip()
         except RateLimitError as exc:
             last_exc = exc
             delay = _RETRY_BASE_DELAY * (2 ** attempt)
             logger.warning("Rate limited (attempt %d/%d). Retrying in %ds…", attempt + 1, _MAX_RETRIES, delay)
             time.sleep(delay)
+        except (APIConnectionError, APIStatusError) as exc:
+            last_exc = exc
+            delay = 5 * (2 ** attempt)
+            logger.warning("API error (attempt %d/%d): %s. Retrying in %ds…", attempt + 1, _MAX_RETRIES, exc, delay)
+            if attempt < _MAX_RETRIES - 1:
+                time.sleep(delay)
     raise RuntimeError(f"LLM call failed after {_MAX_RETRIES} retries: {last_exc}") from last_exc

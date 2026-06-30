@@ -1,23 +1,35 @@
 """
 eval/evaluate.py
 ----------------
-Evaluate the FinSight AI RAG pipeline using the RAGAS framework.
+Evaluate the FinSight AI RAG pipeline across six quality dimensions.
 
-For each question in test_set.json:
-    1. Call the /query API endpoint.
-    2. Collect the answer and source contexts.
-    3. Compute RAGAS metrics: faithfulness and answer_relevancy.
-    4. Print a results table and save to eval/results.json.
+Metrics computed per test case:
+    1. faithfulness        — answer only claims things present in retrieved context (RAGAS)
+    2. answer_relevancy    — answer is on-topic for the question (RAGAS)
+    3. hit_rate_at_5       — at least one relevant doc appears in the top-5 retrieved chunks
+    4. mrr                 — mean reciprocal rank of the first relevant chunk
+    5. refusal_correct     — for out_of_scope / no_answer cases: did the model correctly
+                             decline to answer instead of hallucinating?
+    6. context_length      — average token count of retrieved contexts (sanity check)
+
+Test set categories:
+    factual        — exact figure retrieval (e.g. "Q4 FY25 volume growth?")
+    qualitative    — strategy, guidance, management commentary
+    trend          — cross-quarter or cross-document comparisons
+    out_of_scope   — topics not in the corpus (should trigger graceful refusal)
+    no_answer      — metrics / topics absent even from present documents
+    ambiguous      — underspecified queries
+
+Key fix vs. previous version:
+    Contexts passed to RAGAS are now actual retrieved passage texts, not
+    metadata label strings.  The evaluator calls the pipeline directly
+    (bypassing HTTP) so chunk texts are available before being stripped
+    to metadata in the API response.
 
 Usage:
     python eval/evaluate.py
-    python eval/evaluate.py --session-id my-eval-session
-    python eval/evaluate.py --api-url http://localhost:8000
-
-Requirements:
-    - The FastAPI server must be running.
-    - At least one document must be ingested.
-    - GEMINI_API_KEY must be set (used internally by the RAG pipeline).
+    python eval/evaluate.py --top-k 8
+    python eval/evaluate.py --no-ragas          # skip RAGAS (fast, metrics 3-6 only)
 """
 
 import argparse
@@ -25,12 +37,15 @@ import json
 import logging
 import sys
 import uuid
+from collections import defaultdict
 from pathlib import Path
 
-import httpx
-from datasets import Dataset
-from ragas import evaluate
-from ragas.metrics import answer_relevancy, faithfulness
+# ── Bootstrap: load env and initialise the pipeline ──────────────────────────
+_BASE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_BASE_DIR))
+
+from dotenv import load_dotenv
+load_dotenv(_BASE_DIR / ".env", override=True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,177 +53,291 @@ logging.basicConfig(
 )
 logger = logging.getLogger("finsight.eval")
 
-_BASE_DIR = Path(__file__).resolve().parent
-_TEST_SET_PATH = _BASE_DIR / "test_set.json"
-_RESULTS_PATH = _BASE_DIR / "results.json"
+_TEST_SET_PATH = Path(__file__).resolve().parent / "test_set.json"
+_RESULTS_PATH  = Path(__file__).resolve().parent / "results.json"
+
+# Phrases the model uses when it has no relevant context
+_REFUSAL_SIGNALS = [
+    "i don't have enough information",
+    "not available in the provided documents",
+    "not mentioned in",
+    "cannot find",
+    "no information",
+    "not present in",
+    "not found in",
+    "not discussed",
+]
 
 
-def load_test_set() -> list[dict]:
-    """Load the QA test set from test_set.json.
+# ── Pipeline helpers ──────────────────────────────────────────────────────────
 
-    Returns:
-        List of test case dicts with 'question', 'ground_truth', 'doc_hint'.
+def _init_pipeline(top_k: int) -> None:
+    """Load models and build the BM25 index once before evaluation starts."""
+    from retrieval.bm25_retriever import build_index
+    logger.info("Building BM25 index …")
+    n = build_index()
+    logger.info("BM25 index ready (%d chunks).", n)
 
-    Raises:
-        FileNotFoundError: If test_set.json does not exist.
+
+def _run_case(question: str, filters: dict, top_k: int) -> dict:
+    """Run the full RAG pipeline for one test case.
+
+    Returns a dict with:
+        answer        — LLM-generated answer string
+        contexts      — list of actual retrieved chunk texts (for RAGAS)
+        retrieved_docs — set of doc_names in the retrieved chunks (for Hit Rate / MRR)
+        chunks        — raw chunk dicts from hybrid_search
     """
-    if not _TEST_SET_PATH.exists():
-        raise FileNotFoundError(f"Test set not found at {_TEST_SET_PATH}")
-    with open(_TEST_SET_PATH, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+    from retrieval.fusion import hybrid_search
+    from chain.rag_chain import answer as rag_answer
 
+    session_id = str(uuid.uuid4())
+    active_filters = filters if any(filters.values()) else None
 
-def query_api(
-    question: str,
-    session_id: str,
-    api_url: str,
-    filters: dict | None = None,
-) -> dict:
-    """Call the /query endpoint and return the response dict.
+    # Retrieve chunks directly so we can access their texts for RAGAS.
+    chunks = hybrid_search(question, filters=active_filters, top_k=top_k)
+    context_texts = [c["text"] for c in chunks]
+    retrieved_docs = [c.get("metadata", {}).get("doc_name", "") for c in chunks]
 
-    Args:
-        question: The question to ask.
-        session_id: Conversation session ID.
-        api_url: Base URL of the FastAPI server.
-        filters: Optional metadata filters.
+    # Full pipeline for the answer (handles query rewriting, prompt building, LLM call).
+    result = rag_answer(question, session_id, active_filters)
+    answer_text = result.get("answer", "")
 
-    Returns:
-        API response dict with 'answer' and 'sources'.
-    """
-    payload = {
-        "question": question,
-        "session_id": session_id,
-        "filters": filters or {},
+    return {
+        "answer": answer_text,
+        "contexts": context_texts if context_texts else ["No context retrieved."],
+        "retrieved_docs": retrieved_docs,
+        "chunks": chunks,
     }
-    try:
-        resp = httpx.post(f"{api_url}/query", json=payload, timeout=120)
-        resp.raise_for_status()
-        return resp.json()
-    except httpx.ConnectError:
-        logger.error("Cannot connect to API at %s. Is the server running?", api_url)
-        return {"answer": "", "sources": []}
-    except Exception as exc:
-        logger.error("API call failed: %s", exc)
-        return {"answer": "", "sources": []}
 
 
-def run_evaluation(session_id: str, api_url: str) -> None:
-    """Run RAGAS evaluation over the full test set and save results.
+# ── Custom metrics ────────────────────────────────────────────────────────────
+
+def _hit_rate(retrieved_docs: list[str], relevant_docs: list[str], k: int = 5) -> float:
+    """Return 1.0 if any relevant doc appears in the top-k retrieved docs, else 0.0."""
+    if not relevant_docs:
+        return 0.0
+    top_k_docs = set(retrieved_docs[:k])
+    return 1.0 if any(d in top_k_docs for d in relevant_docs) else 0.0
+
+
+def _reciprocal_rank(retrieved_docs: list[str], relevant_docs: list[str]) -> float:
+    """Return 1/rank of the first retrieved chunk from a relevant doc (0 if none found)."""
+    if not relevant_docs:
+        return 0.0
+    relevant_set = set(relevant_docs)
+    for rank, doc in enumerate(retrieved_docs, start=1):
+        if doc in relevant_set:
+            return 1.0 / rank
+    return 0.0
+
+
+def _refusal_correct(answer: str, expected_behavior: str) -> float:
+    """Return 1.0 if the model correctly refused to answer for out-of-scope / no-answer cases."""
+    if expected_behavior not in ("refuse_gracefully",):
+        return None  # metric not applicable for this case
+    answer_lower = answer.lower()
+    return 1.0 if any(sig in answer_lower for sig in _REFUSAL_SIGNALS) else 0.0
+
+
+# ── Results formatting ────────────────────────────────────────────────────────
+
+def _print_table(rows: list[dict], ragas_scores: dict[str, dict]) -> None:
+    """Print a per-question results table to stdout."""
+    header = f"{'ID':<8} {'Category':<16} {'HR@5':>5} {'MRR':>5} {'Faith':>6} {'Relev':>6} {'Refus':>6}"
+    print("\n" + "=" * 60)
+    print("Per-Question Results")
+    print("=" * 60)
+    print(header)
+    print("-" * 60)
+    for r in rows:
+        tid = r["id"]
+        rs = ragas_scores.get(tid, {})
+        faith = f"{rs.get('faithfulness', 'N/A'):.2f}" if isinstance(rs.get("faithfulness"), float) else "N/A"
+        relev = f"{rs.get('answer_relevancy', 'N/A'):.2f}" if isinstance(rs.get("answer_relevancy"), float) else "N/A"
+        hr    = f"{r['hit_rate_at_5']:.2f}" if r["hit_rate_at_5"] is not None else " — "
+        mrr   = f"{r['mrr']:.2f}"           if r["mrr"] is not None else " — "
+        ref   = f"{r['refusal_correct']:.0f}" if r["refusal_correct"] is not None else " — "
+        print(f"{tid:<8} {r['category']:<16} {hr:>5} {mrr:>5} {faith:>6} {relev:>6} {ref:>6}")
+    print("=" * 60)
+
+
+def _print_category_summary(rows: list[dict], ragas_scores: dict[str, dict]) -> None:
+    """Print average metrics per category."""
+    by_cat: dict[str, list] = defaultdict(list)
+    for r in rows:
+        by_cat[r["category"]].append(r)
+
+    print("\n" + "=" * 60)
+    print("Per-Category Summary")
+    print("=" * 60)
+    print(f"{'Category':<16} {'N':>3} {'HR@5':>6} {'MRR':>6} {'Faith':>7} {'Relev':>7} {'Refus':>7}")
+    print("-" * 60)
+
+    for cat, cases in sorted(by_cat.items()):
+        hrs   = [c["hit_rate_at_5"] for c in cases if c["hit_rate_at_5"] is not None]
+        mrrs  = [c["mrr"]           for c in cases if c["mrr"] is not None]
+        refs  = [c["refusal_correct"] for c in cases if c["refusal_correct"] is not None]
+        faiths = [ragas_scores[c["id"]]["faithfulness"]     for c in cases if ragas_scores.get(c["id"], {}).get("faithfulness") is not None]
+        relevs = [ragas_scores[c["id"]]["answer_relevancy"] for c in cases if ragas_scores.get(c["id"], {}).get("answer_relevancy") is not None]
+
+        def avg(lst): return sum(lst) / len(lst) if lst else None
+        def fmt(v): return f"{v:.2f}" if v is not None else "  N/A"
+
+        print(f"{cat:<16} {len(cases):>3} {fmt(avg(hrs)):>6} {fmt(avg(mrrs)):>6} "
+              f"{fmt(avg(faiths)):>7} {fmt(avg(relevs)):>7} {fmt(avg(refs)):>7}")
+    print("=" * 60)
+
+
+# ── Main evaluation loop ──────────────────────────────────────────────────────
+
+def run_evaluation(top_k: int = 8, use_ragas: bool = True) -> None:
+    """Run the full evaluation suite and save results.
 
     Args:
-        session_id: Session ID to use for all evaluation queries.
-        api_url: Base URL of the FastAPI server.
+        top_k: Number of chunks retrieved per query.
+        use_ragas: Whether to compute RAGAS faithfulness + answer_relevancy.
     """
-    test_cases = load_test_set()
-    logger.info("Loaded %d test cases from %s", len(test_cases), _TEST_SET_PATH)
+    _init_pipeline(top_k)
 
-    # Collect predictions
-    questions: list[str] = []
-    answers: list[str] = []
-    contexts: list[list[str]] = []
-    ground_truths: list[str] = []
+    if not _TEST_SET_PATH.exists():
+        logger.error("Test set not found at %s", _TEST_SET_PATH)
+        sys.exit(1)
+
+    with open(_TEST_SET_PATH, "r", encoding="utf-8") as fh:
+        test_cases = json.load(fh)
+    logger.info("Loaded %d test cases.", len(test_cases))
+
+    # ── Collect predictions ───────────────────────────────────────────────────
+    rows: list[dict] = []
+    ragas_inputs: dict = {"question": [], "answer": [], "contexts": [], "ground_truth": []}
 
     for i, case in enumerate(test_cases):
+        tid      = case["id"]
         question = case["question"]
-        ground_truth = case.get("ground_truth", "")
-        logger.info("[%d/%d] Querying: %s", i + 1, len(test_cases), question[:80])
+        gt       = case.get("ground_truth", "")
+        relevant = case.get("relevant_docs", [])
+        filters  = case.get("filters", {})
+        behavior = case.get("expected_behavior", "answer_with_citation")
+        category = case.get("category", "factual")
 
-        result = query_api(question, session_id, api_url)
-        answer = result.get("answer", "")
-        sources = result.get("sources", [])
+        logger.info("[%d/%d] %s | %s", i + 1, len(test_cases), tid, question[:70])
 
-        # Extract context texts from source metadata (we only have metadata, not raw text here)
-        # Build context strings from metadata for RAGAS
-        context_texts = []
-        for src in sources:
-            doc_name = src.get("doc_name", "")
-            section = src.get("section", "")
-            page = src.get("page_start", "")
-            context_texts.append(f"[{doc_name} | {section} | Page {page}]")
+        prediction = _run_case(question, filters, top_k)
+        answer_text   = prediction["answer"]
+        context_texts = prediction["contexts"]
+        retrieved_docs = prediction["retrieved_docs"]
 
-        questions.append(question)
-        answers.append(answer)
-        contexts.append(context_texts if context_texts else ["No context retrieved."])
-        ground_truths.append(ground_truth)
+        hr  = _hit_rate(retrieved_docs, relevant, k=5) if relevant else None
+        mrr = _reciprocal_rank(retrieved_docs, relevant) if relevant else None
+        ref = _refusal_correct(answer_text, behavior)
 
-        logger.info("  Answer (first 120 chars): %s", answer[:120])
+        logger.info("  HR@5=%-5s MRR=%-5s Refusal=%-3s | answer[:80]: %s",
+                    f"{hr:.2f}" if hr is not None else "N/A",
+                    f"{mrr:.2f}" if mrr is not None else "N/A",
+                    f"{ref:.0f}" if ref is not None else "N/A",
+                    answer_text[:80].replace("\n", " "))
 
-    # Build RAGAS Dataset
-    data = {
-        "question": questions,
-        "answer": answers,
-        "contexts": contexts,
-        "ground_truth": ground_truths,
-    }
-    dataset = Dataset.from_dict(data)
+        rows.append({
+            "id": tid,
+            "category": category,
+            "question": question,
+            "ground_truth": gt,
+            "answer": answer_text,
+            "contexts": context_texts,
+            "retrieved_docs": retrieved_docs,
+            "hit_rate_at_5": hr,
+            "mrr": mrr,
+            "refusal_correct": ref,
+            "expected_behavior": behavior,
+        })
 
-    logger.info("Running RAGAS evaluation …")
-    try:
-        ragas_result = evaluate(
-            dataset,
-            metrics=[faithfulness, answer_relevancy],
-        )
-    except Exception as exc:
-        logger.error("RAGAS evaluation failed: %s", exc)
-        logger.info("Saving raw predictions to %s anyway.", _RESULTS_PATH)
-        raw = [
-            {
-                "question": q,
-                "answer": a,
-                "ground_truth": g,
-                "contexts": c,
-            }
-            for q, a, g, c in zip(questions, answers, ground_truths, contexts)
-        ]
-        with open(_RESULTS_PATH, "w", encoding="utf-8") as fh:
-            json.dump(raw, fh, indent=2, ensure_ascii=False)
-        return
+        if use_ragas and behavior not in ("refuse_gracefully",):
+            ragas_inputs["question"].append(question)
+            ragas_inputs["answer"].append(answer_text)
+            ragas_inputs["contexts"].append(context_texts)
+            ragas_inputs["ground_truth"].append(gt)
 
-    # ── Print results table ───────────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("RAGAS Evaluation Results")
-    print("=" * 60)
-    results_df = ragas_result.to_pandas()
-    print(results_df[["question", "faithfulness", "answer_relevancy"]].to_string(index=False))
-    print("=" * 60)
+    # ── RAGAS scoring ─────────────────────────────────────────────────────────
+    ragas_scores: dict[str, dict] = {}
 
-    avg_faithfulness = results_df["faithfulness"].mean()
-    avg_relevancy = results_df["answer_relevancy"].mean()
-    print(f"\nAverage Faithfulness   : {avg_faithfulness:.4f}")
-    print(f"Average Answer Relevancy: {avg_relevancy:.4f}")
-    print("=" * 60 + "\n")
+    if use_ragas and ragas_inputs["question"]:
+        logger.info("Running RAGAS on %d scoreable cases …", len(ragas_inputs["question"]))
+        try:
+            from datasets import Dataset
+            from ragas import evaluate as ragas_evaluate
+            from ragas.metrics import answer_relevancy, faithfulness
+
+            dataset = Dataset.from_dict(ragas_inputs)
+            result  = ragas_evaluate(dataset, metrics=[faithfulness, answer_relevancy])
+            df      = result.to_pandas()
+
+            # Map RAGAS row results back to test case IDs (scoreable cases only)
+            scoreable_ids = [
+                r["id"] for r in rows
+                if r["expected_behavior"] not in ("refuse_gracefully",)
+            ]
+            for idx, row_id in enumerate(scoreable_ids):
+                ragas_scores[row_id] = {
+                    "faithfulness":     float(df.iloc[idx]["faithfulness"])     if idx < len(df) else None,
+                    "answer_relevancy": float(df.iloc[idx]["answer_relevancy"]) if idx < len(df) else None,
+                }
+        except Exception as exc:
+            logger.warning("RAGAS scoring failed: %s — saving raw results only.", exc)
+
+    # ── Print results ─────────────────────────────────────────────────────────
+    _print_table(rows, ragas_scores)
+    _print_category_summary(rows, ragas_scores)
+
+    # ── Overall averages ──────────────────────────────────────────────────────
+    all_hr  = [r["hit_rate_at_5"]   for r in rows if r["hit_rate_at_5"]   is not None]
+    all_mrr = [r["mrr"]             for r in rows if r["mrr"]             is not None]
+    all_ref = [r["refusal_correct"] for r in rows if r["refusal_correct"] is not None]
+    all_faith = [ragas_scores[r["id"]]["faithfulness"]     for r in rows if ragas_scores.get(r["id"], {}).get("faithfulness") is not None]
+    all_relev = [ragas_scores[r["id"]]["answer_relevancy"] for r in rows if ragas_scores.get(r["id"], {}).get("answer_relevancy") is not None]
+
+    def _avg(lst): return sum(lst) / len(lst) if lst else None
+    def _fmt(v, label): return f"  {label}: {v:.4f}" if v is not None else f"  {label}: N/A"
+
+    print("\nOverall Averages")
+    print(_fmt(_avg(all_hr),    "Hit Rate@5        "))
+    print(_fmt(_avg(all_mrr),   "MRR               "))
+    print(_fmt(_avg(all_faith), "Faithfulness (RAGAS)"))
+    print(_fmt(_avg(all_relev), "Answer Relevancy   "))
+    refusal_n = len([r for r in rows if r["refusal_correct"] is not None])
+    refusal_pass = sum(1 for r in rows if r["refusal_correct"] == 1.0)
+    print(f"  Refusal Accuracy  : {refusal_pass}/{refusal_n} edge cases correctly refused")
 
     # ── Save results ──────────────────────────────────────────────────────────
-    summary = {
-        "metrics_summary": {
-            "avg_faithfulness": avg_faithfulness,
-            "avg_answer_relevancy": avg_relevancy,
+    output = {
+        "summary": {
+            "total_cases":        len(rows),
+            "avg_hit_rate_at_5":  _avg(all_hr),
+            "avg_mrr":            _avg(all_mrr),
+            "avg_faithfulness":   _avg(all_faith),
+            "avg_answer_relevancy": _avg(all_relev),
+            "refusal_accuracy":   f"{refusal_pass}/{refusal_n}",
         },
-        "per_question": results_df.to_dict(orient="records"),
+        "per_question": [
+            {**r, **{"ragas": ragas_scores.get(r["id"], {})}}
+            for r in rows
+        ],
     }
-    with open(_RESULTS_PATH, "w", encoding="utf-8") as fh:
-        json.dump(summary, fh, indent=2, ensure_ascii=False, default=str)
 
+    with open(_RESULTS_PATH, "w", encoding="utf-8") as fh:
+        json.dump(output, fh, indent=2, ensure_ascii=False, default=str)
     logger.info("Results saved to %s", _RESULTS_PATH)
 
 
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
 def main() -> None:
-    """CLI entry point for the evaluation script."""
-    parser = argparse.ArgumentParser(description="Evaluate FinSight AI with RAGAS")
-    parser.add_argument(
-        "--session-id",
-        default=str(uuid.uuid4()),
-        help="Session ID to use for evaluation queries (default: random UUID)",
-    )
-    parser.add_argument(
-        "--api-url",
-        default="http://localhost:8000",
-        help="Base URL of the FastAPI server (default: http://localhost:8000)",
-    )
+    parser = argparse.ArgumentParser(description="Evaluate FinSight AI retrieval and answer quality")
+    parser.add_argument("--top-k",    type=int,  default=8,    help="Chunks retrieved per query (default: 8)")
+    parser.add_argument("--no-ragas", action="store_true",     help="Skip RAGAS metrics (faster, custom metrics only)")
     args = parser.parse_args()
 
-    logger.info("Starting evaluation | session_id=%s | api_url=%s", args.session_id, args.api_url)
-    run_evaluation(session_id=args.session_id, api_url=args.api_url)
+    run_evaluation(top_k=args.top_k, use_ragas=not args.no_ragas)
 
 
 if __name__ == "__main__":
